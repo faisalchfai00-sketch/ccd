@@ -7,6 +7,8 @@ const cookieParser = require('cookie-parser');
 const jwt = require('jsonwebtoken');
 const admin = require('firebase-admin');
 const fetch = require('node-fetch');
+const path = require('path');
+const ExcelJS = require('exceljs');
 require('dotenv').config();
 
 // ==================== FIREBASE ADMIN INIT ====================
@@ -674,6 +676,153 @@ app.post('/api/admin/logout-user', authenticateAdmin, async (req, res) => {
   } catch (error) {
     console.error('Force logout error:', error);
     res.status(500).json({ error: error.message });
+  }
+});
+
+
+// ==================== ADDITIONAL REQUEST EXCEL EXPORTS ====================
+const excelTemplateConfig = {
+  cdr: {
+    file: 'CDR.xlsx',
+    downloadName: 'CDR.xlsx',
+    headers: ['mobile_number', 'from_date', 'to_date'],
+    dateColumns: true
+  },
+  cnic: {
+    file: 'Get CNIC.xlsx',
+    downloadName: 'Get CNIC.xlsx',
+    headers: ['cnic_number'],
+    dateColumns: false
+  },
+  imei: {
+    file: 'IMEI.xlsx',
+    downloadName: 'IMEI.xlsx',
+    headers: ['mobile_number', 'from_date', 'to_date'],
+    dateColumns: true
+  },
+  'ownership-location': {
+    file: 'Ownership + Location.xlsx',
+    downloadName: 'Ownership + Location.xlsx',
+    headers: ['mobile_number', 'request_type'],
+    dateColumns: false
+  }
+};
+
+function parseExportDate(value, fieldName) {
+  const raw = String(value || '').trim();
+  if (!raw) throw new Error(`${fieldName} is required`);
+
+  let match = raw.match(/^(\d{1,2})[\/.-](\d{1,2})[\/.-](\d{4})$/);
+  let day, month, year;
+  if (match) {
+    day = Number(match[1]);
+    month = Number(match[2]);
+    year = Number(match[3]);
+  } else {
+    match = raw.match(/^(\d{4})-(\d{1,2})-(\d{1,2})$/);
+    if (!match) throw new Error(`${fieldName} must use DD/MM/YYYY`);
+    year = Number(match[1]);
+    month = Number(match[2]);
+    day = Number(match[3]);
+  }
+
+  const date = new Date(Date.UTC(year, month - 1, day));
+  if (date.getUTCFullYear() !== year || date.getUTCMonth() !== month - 1 || date.getUTCDate() !== day) {
+    throw new Error(`${fieldName} is not a valid date`);
+  }
+  return date;
+}
+
+app.post('/api/download-excel', authenticateToken, async (req, res) => {
+  try {
+    const type = String((req.body && req.body.type) || '').trim().toLowerCase();
+    const config = excelTemplateConfig[type];
+    if (!config) {
+      return res.status(400).json({ error: 'Invalid Excel export type' });
+    }
+
+    const suppliedNumbers = req.body && req.body.numbers;
+    if (!Array.isArray(suppliedNumbers)) {
+      return res.status(400).json({ error: 'Numbers must be provided as a list' });
+    }
+
+    const numbers = [...new Set(suppliedNumbers
+      .map(value => String(value == null ? '' : value).replace(/\D/g, ''))
+      .filter(Boolean))];
+
+    if (!numbers.length) {
+      return res.status(400).json({ error: 'At least one valid number is required' });
+    }
+    if (numbers.length > 50000) {
+      return res.status(413).json({ error: 'A maximum of 50,000 entries can be exported at once' });
+    }
+
+    let fromDate = null;
+    let toDate = null;
+    if (config.dateColumns) {
+      try {
+        fromDate = parseExportDate(req.body.fromDate, 'Date After Track');
+        toDate = parseExportDate(req.body.toDate, 'TO Date');
+      } catch (dateError) {
+        return res.status(400).json({ error: dateError.message });
+      }
+    }
+
+    let requestType = '';
+    if (type === 'ownership-location') {
+      requestType = String((req.body && req.body.requestType) || '').trim().toLowerCase();
+      if (!['location', 'ownership'].includes(requestType)) {
+        return res.status(400).json({ error: 'Request type must be location or ownership' });
+      }
+    }
+
+    const templatePath = path.join(__dirname, 'templates', config.file);
+    const workbook = new ExcelJS.Workbook();
+    await workbook.xlsx.readFile(templatePath);
+    const worksheet = workbook.worksheets[0];
+    if (!worksheet) {
+      return res.status(500).json({ error: 'Excel template has no worksheet' });
+    }
+
+    // Confirm the supplied template still has the expected header row.
+    const actualHeaders = config.headers.map((_, index) => String(worksheet.getCell(1, index + 1).value || '').trim());
+    if (actualHeaders.some((header, index) => header !== config.headers[index])) {
+      return res.status(500).json({ error: 'Excel template headers do not match the export format' });
+    }
+
+    // Preserve the sample workbook's layout and row formatting, but remove its example data.
+    const styleSourceRow = worksheet.getRow(2);
+    const lastTemplateRow = Math.max(worksheet.rowCount, 2);
+    const finalRow = Math.max(lastTemplateRow, numbers.length + 1);
+    for (let rowNumber = 2; rowNumber <= finalRow; rowNumber++) {
+      const row = worksheet.getRow(rowNumber);
+      for (let column = 1; column <= config.headers.length; column++) {
+        const cell = row.getCell(column);
+        cell.style = JSON.parse(JSON.stringify(styleSourceRow.getCell(column).style || {}));
+        cell.value = null;
+      }
+    }
+
+    numbers.forEach((number, index) => {
+      const row = worksheet.getRow(index + 2);
+      row.getCell(1).value = number;
+
+      if (config.dateColumns) {
+        row.getCell(2).value = fromDate;
+        row.getCell(3).value = toDate;
+      } else if (type === 'ownership-location') {
+        row.getCell(2).value = requestType;
+      }
+    });
+
+    const outputBuffer = await workbook.xlsx.writeBuffer();
+    res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+    res.setHeader('Content-Disposition', `attachment; filename="${config.downloadName}"`);
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(200).send(Buffer.from(outputBuffer));
+  } catch (error) {
+    console.error('Excel export error:', error);
+    return res.status(500).json({ error: 'Unable to generate Excel file' });
   }
 });
 
