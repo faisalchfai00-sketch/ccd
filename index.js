@@ -7,7 +7,6 @@ const cookieParser = require('cookie-parser');
 const jwt = require('jsonwebtoken');
 const admin = require('firebase-admin');
 const fetch = require('node-fetch');
-const path = require('path');
 const ExcelJS = require('exceljs');
 require('dotenv').config();
 
@@ -47,6 +46,7 @@ try {
 
 // ==================== EXPRESS SETUP ====================
 const app = express();
+const APP_VERSION = '1.0.1';
 const JWT_SECRET = process.env.JWT_SECRET || 'fallback_secret_change_me';
 
 // Middleware
@@ -162,6 +162,7 @@ const authenticateAdmin = async (req, res, next) => {
 app.get('/', (req, res) => {
   res.json({ 
     status: '🟢 Suspect Tracker API Running',
+    version: APP_VERSION,
     firebase: firebaseInitialized ? '✅ connected' : '❌ not connected',
     timestamp: new Date().toISOString()
   });
@@ -683,25 +684,21 @@ app.post('/api/admin/logout-user', authenticateAdmin, async (req, res) => {
 // ==================== ADDITIONAL REQUEST EXCEL EXPORTS ====================
 const excelTemplateConfig = {
   cdr: {
-    file: 'CDR.xlsx',
     downloadName: 'CDR.xlsx',
     headers: ['mobile_number', 'from_date', 'to_date'],
     dateColumns: true
   },
   cnic: {
-    file: 'Get CNIC.xlsx',
     downloadName: 'Get CNIC.xlsx',
     headers: ['cnic_number'],
     dateColumns: false
   },
   imei: {
-    file: 'IMEI.xlsx',
     downloadName: 'IMEI.xlsx',
     headers: ['mobile_number', 'from_date', 'to_date'],
     dateColumns: true
   },
   'ownership-location': {
-    file: 'Ownership + Location.xlsx',
     downloadName: 'Ownership + Location.xlsx',
     headers: ['mobile_number', 'request_type'],
     dateColumns: false
@@ -776,53 +773,66 @@ app.post('/api/download-excel', authenticateToken, async (req, res) => {
       }
     }
 
-    const templatePath = path.join(__dirname, 'templates', config.file);
+    // Build the workbook in memory. This deliberately avoids reading template files
+    // from disk because Vercel serverless deployments do not always include runtime
+    // assets alongside the function. The columns and layout match the supplied samples.
     const workbook = new ExcelJS.Workbook();
-    await workbook.xlsx.readFile(templatePath);
-    const worksheet = workbook.worksheets[0];
-    if (!worksheet) {
-      return res.status(500).json({ error: 'Excel template has no worksheet' });
-    }
+    workbook.creator = 'Suspect Tracker';
+    workbook.created = new Date();
+    const worksheet = workbook.addWorksheet('Sheet1');
 
-    // Confirm the supplied template still has the expected header row.
-    const actualHeaders = config.headers.map((_, index) => String(worksheet.getCell(1, index + 1).value || '').trim());
-    if (actualHeaders.some((header, index) => header !== config.headers[index])) {
-      return res.status(500).json({ error: 'Excel template headers do not match the export format' });
-    }
+    worksheet.addRow(config.headers);
+    const thinBorder = {
+      top: { style: 'thin' },
+      left: { style: 'thin' },
+      bottom: { style: 'thin' },
+      right: { style: 'thin' }
+    };
 
-    // Preserve the sample workbook's layout and row formatting, but remove its example data.
-    const styleSourceRow = worksheet.getRow(2);
-    const lastTemplateRow = Math.max(worksheet.rowCount, 2);
-    const finalRow = Math.max(lastTemplateRow, numbers.length + 1);
-    for (let rowNumber = 2; rowNumber <= finalRow; rowNumber++) {
-      const row = worksheet.getRow(rowNumber);
-      for (let column = 1; column <= config.headers.length; column++) {
-        const cell = row.getCell(column);
-        cell.style = JSON.parse(JSON.stringify(styleSourceRow.getCell(column).style || {}));
-        cell.value = null;
-      }
-    }
+    const headerRow = worksheet.getRow(1);
+    headerRow.height = 18;
+    headerRow.font = { name: 'Calibri', size: 11, bold: true };
+    headerRow.alignment = { horizontal: 'center', vertical: 'middle' };
+    headerRow.eachCell((cell) => { cell.border = thinBorder; });
 
-    numbers.forEach((number, index) => {
-      const row = worksheet.getRow(index + 2);
-      row.getCell(1).value = number;
+    const widths = {
+      cdr: [18, 15, 15],
+      cnic: [18],
+      imei: [18, 15, 15],
+      'ownership-location': [18, 18]
+    }[type];
+    widths.forEach((width, index) => { worksheet.getColumn(index + 1).width = width; });
 
+    numbers.forEach((number) => {
+      const values = [String(number)];
       if (config.dateColumns) {
-        row.getCell(2).value = fromDate;
-        row.getCell(3).value = toDate;
+        values.push(fromDate, toDate);
       } else if (type === 'ownership-location') {
-        row.getCell(2).value = requestType;
+        values.push(requestType);
       }
+
+      const row = worksheet.addRow(values);
+      row.alignment = { horizontal: 'center', vertical: 'middle' };
+      row.eachCell((cell, columnNumber) => {
+        cell.border = thinBorder;
+        if (columnNumber === 1) {
+          // Keep mobile numbers, IMEIs and CNICs as text to preserve all digits.
+          cell.numFmt = '@';
+        } else if (config.dateColumns) {
+          cell.numFmt = 'dd/mm/yyyy';
+        }
+      });
     });
 
+    worksheet.views = [{ state: 'frozen', ySplit: 1 }];
     const outputBuffer = await workbook.xlsx.writeBuffer();
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
     res.setHeader('Content-Disposition', `attachment; filename="${config.downloadName}"`);
     res.setHeader('Cache-Control', 'no-store');
     return res.status(200).send(Buffer.from(outputBuffer));
   } catch (error) {
-    console.error('Excel export error:', error);
-    return res.status(500).json({ error: 'Unable to generate Excel file' });
+    console.error('Excel export error:', { message: error && error.message, stack: error && error.stack });
+    return res.status(500).json({ error: 'Excel generation failed on the server. Please contact the administrator.' });
   }
 });
 
