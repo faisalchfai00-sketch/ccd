@@ -1,7 +1,7 @@
 {
   "name": "suspect-tracker-backend",
-  "version": "1.0.6",
-  "description": "Backend for Suspect Tracker",
+  "version": "1.0.7",
+  "description": "Suspect Tracker backend with admin-managed LARC access approval and Excel exports",
   "main": "index.js",
   "scripts": {
     "start": "node index.js",
