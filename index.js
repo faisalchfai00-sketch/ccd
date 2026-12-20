@@ -46,7 +46,7 @@ try {
 
 // ==================== EXPRESS SETUP ====================
 const app = express();
-const APP_VERSION = '1.0.6';
+const APP_VERSION = '1.0.7';
 const JWT_SECRET = process.env.JWT_SECRET || 'fallback_secret_change_me';
 
 // Middleware
@@ -273,6 +273,13 @@ app.post('/api/save-output', authenticateToken, async (req, res) => {
       return res.status(400).json({ error: 'Category and outputData required' });
     }
 
+    if (String(category).toLowerCase() === 'larc') {
+      const accessDoc = await db.collection('users').doc(uid).get();
+      if (!accessDoc.exists || accessDoc.data().larcApproved !== true) {
+        return res.status(403).json({ error: 'LARC access denied. Admin approval required.' });
+      }
+    }
+
     const historyEntry = {
       userId: uid,
       category,
@@ -447,6 +454,7 @@ app.post('/api/admin/create-user', authenticateAdmin, async (req, res) => {
     await db.collection('users').doc(userRecord.uid).set({
       status: 'active',
       sessionVersion: 0,
+      larcApproved: false,
       settings: {
         refNo: '1/DO CCD',
         centerDo: 'PAKPATTAN',
@@ -559,7 +567,8 @@ app.get('/api/admin/all-users', authenticateAdmin, async (req, res) => {
           imei: stats.imei || 0,
           total: stats.total || 0
         },
-        settings: userSettings.settings || {}
+        settings: userSettings.settings || {},
+        larcApproved: userSettings.larcApproved === true
       });
     }
     
@@ -567,6 +576,45 @@ app.get('/api/admin/all-users', authenticateAdmin, async (req, res) => {
   } catch (error) {
     console.error('Get all users error:', error);
     res.status(500).json({ error: error.message });
+  }
+});
+
+// ==================== ADMIN: GRANT / REVOKE LARC ACCESS ====================
+// Access is denied by default. Only an authenticated admin can change this flag.
+app.post('/api/admin/larc-access', authenticateAdmin, async (req, res) => {
+  try {
+    const uid = String((req.body && req.body.uid) || '').trim();
+    const approved = req.body && req.body.approved;
+    if (!uid || typeof approved !== 'boolean') {
+      return res.status(400).json({ error: 'User ID and boolean approval status are required.' });
+    }
+
+    const userRef = db.collection('users').doc(uid);
+    const userDoc = await userRef.get();
+    if (!userDoc.exists) return res.status(404).json({ error: 'User account not found.' });
+
+    await userRef.set({
+      larcApproved: approved,
+      larcApprovalUpdatedAt: admin.firestore.FieldValue.serverTimestamp(),
+      larcApprovalUpdatedBy: req.admin.email
+    }, { merge: true });
+
+    return res.json({ success: true, uid, larcApproved: approved });
+  } catch (error) {
+    console.error('Update LARC approval error:', error);
+    return res.status(500).json({ error: 'Could not update LARC approval.' });
+  }
+});
+
+// User-facing access check used by the LARC page. Missing approval always means locked.
+app.get('/api/larc/access', authenticateToken, async (req, res) => {
+  try {
+    const userDoc = await db.collection('users').doc(req.user.uid).get();
+    const approved = userDoc.exists && userDoc.data().larcApproved === true;
+    return res.json({ approved });
+  } catch (error) {
+    console.error('Check LARC approval error:', error);
+    return res.status(500).json({ error: 'Unable to verify LARC access.' });
   }
 });
 
@@ -672,19 +720,32 @@ app.post('/api/download-excel', authenticateToken, async (req, res) => {
     let larcColumnHeader = '';
 
     if (type === 'larc') {
+      const accessDoc = await db.collection('users').doc(req.user.uid).get();
+      if (!accessDoc.exists || accessDoc.data().larcApproved !== true) {
+        return res.status(403).json({ error: 'LARC access denied. Admin approval required.' });
+      }
       const allowedRequestTypes = ['CDR', 'IMEI', 'Location', 'Sub Info', 'Get CNIC'];
       const suppliedTypes = req.body && req.body.requestTypes;
       if (!Array.isArray(suppliedTypes) || !suppliedTypes.length || suppliedTypes.some(value => !allowedRequestTypes.includes(String(value)))) {
         return res.status(400).json({ error: 'Select one or more valid LARC request types' });
       }
       larcRequestTypes = [...new Set(suppliedTypes.map(value => String(value)))];
+      const isLocationOwnershipOnly = larcRequestTypes.every(value => ['Location', 'Sub Info'].includes(value));
       const columnParts = [];
       if (larcRequestTypes.includes('IMEI')) columnParts.push('imei');
       if (larcRequestTypes.includes('Get CNIC')) columnParts.push('cnic');
       if (larcRequestTypes.some(value => ['CDR', 'Location', 'Sub Info'].includes(value))) columnParts.push('mobile_number');
       larcColumnHeader = columnParts.join('/');
       const hasDateColumns = larcRequestTypes.some(value => value === 'CDR' || value === 'IMEI');
-      config = {
+      config = isLocationOwnershipOnly ? {
+        downloadName: larcRequestTypes.length === 1 && larcRequestTypes[0] === 'Location'
+          ? 'location.xlsx'
+          : (larcRequestTypes.length === 1 && larcRequestTypes[0] === 'Sub Info' ? 'ownership.xlsx' : 'location-ownership.xlsx'),
+        headers: ['mobile_number', 'request_type'],
+        dateColumns: false,
+        larcLocationOwnershipOnly: true,
+        requestTypeLabels: larcRequestTypes.map(value => value === 'Location' ? 'location' : 'ownership')
+      } : {
         downloadName: `${larcRequestTypes.join(' + ')}.xlsx`,
         headers: hasDateColumns ? [larcColumnHeader, 'from_date', 'to_date'] : [larcColumnHeader],
         dateColumns: hasDateColumns
@@ -701,9 +762,26 @@ app.post('/api/download-excel', authenticateToken, async (req, res) => {
       return res.status(400).json({ error: 'Numbers must be provided as a list' });
     }
 
-    const numbers = [...new Set(suppliedNumbers
+    let numbers = [...new Set(suppliedNumbers
       .map(value => String(value == null ? '' : value).replace(/\D/g, ''))
       .filter(Boolean))];
+
+    if (type === 'larc' && config.larcLocationOwnershipOnly) {
+      const normalized = [];
+      const invalid = [];
+      numbers.forEach((digits) => {
+        let msisdn = '';
+        if (digits.startsWith('92') && digits.length === 12) msisdn = digits;
+        else if (digits.startsWith('0') && digits.length === 11) msisdn = '92' + digits.slice(1);
+        else if (digits.startsWith('3') && digits.length === 10) msisdn = '92' + digits;
+        if (msisdn) normalized.push(msisdn);
+        else invalid.push(digits);
+      });
+      if (invalid.length) {
+        return res.status(400).json({ error: 'Invalid mobile number length. Use 11 digits starting with 0, 12 digits starting with 92, or 10 digits starting with 3.' });
+      }
+      numbers = [...new Set(normalized)];
+    }
 
     if (!numbers.length) {
       return res.status(400).json({ error: 'At least one valid number is required' });
@@ -761,7 +839,7 @@ app.post('/api/download-excel', authenticateToken, async (req, res) => {
     headerRow.alignment = { horizontal: 'center', vertical: 'middle' };
     headerRow.eachCell((cell) => { cell.border = thinBorder; });
 
-    const widths = type === 'larc' ? (config.dateColumns ? [26, 15, 15] : [26]) : {
+    const widths = type === 'larc' ? (config.larcLocationOwnershipOnly ? [22, 18] : (config.dateColumns ? [26, 15, 15] : [26])) : {
       cdr: [18, 15, 15],
       cnic: [18],
       imei: [18, 15, 15],
@@ -770,6 +848,18 @@ app.post('/api/download-excel', authenticateToken, async (req, res) => {
     widths.forEach((width, index) => { worksheet.getColumn(index + 1).width = width; });
 
     numbers.forEach((number) => {
+      if (type === 'larc' && config.larcLocationOwnershipOnly) {
+        config.requestTypeLabels.forEach((label) => {
+          const row = worksheet.addRow([String(number), label]);
+          row.alignment = { horizontal: 'center', vertical: 'middle' };
+          row.eachCell((cell) => {
+            cell.border = thinBorder;
+            cell.numFmt = '@';
+          });
+        });
+        return;
+      }
+
       const values = [String(number)];
       if (config.dateColumns) {
         values.push(fromDate || '', toDate || '');
