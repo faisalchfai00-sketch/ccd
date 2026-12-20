@@ -46,7 +46,7 @@ try {
 
 // ==================== EXPRESS SETUP ====================
 const app = express();
-const APP_VERSION = '1.0.5';
+const APP_VERSION = '1.0.6';
 const JWT_SECRET = process.env.JWT_SECRET || 'fallback_secret_change_me';
 
 // Middleware
@@ -104,34 +104,23 @@ app.use((req, res, next) => {
 const authenticateToken = async (req, res, next) => {
   const authHeader = req.headers['authorization'];
   const token = authHeader && authHeader.split(' ')[1];
-
-  if (!token) {
-    return res.status(401).json({ error: 'Access token required' });
-  }
-
-  if (tokenBlacklist.has(token)) {
-    console.log('Token is blacklisted, rejecting request');
-    return res.status(403).json({ error: 'Token has been revoked. Please login again.' });
-  }
-
-  jwt.verify(token, JWT_SECRET, async (err, user) => {
-    if (err) {
-      return res.status(403).json({ error: 'Invalid or expired token' });
-    }
-    
-    try {
-      const userDoc = await db.collection('users').doc(user.uid).get();
-      if (userDoc.exists && userDoc.data().status === 'blocked') {
-        tokenBlacklist.add(token);
-        return res.status(403).json({ error: 'User account has been blocked' });
-      }
-    } catch (dbError) {
-      console.error('Error checking user status:', dbError);
-    }
-    
+  if (!token) return res.status(401).json({ error: 'Access token required' });
+  if (tokenBlacklist.has(token)) return res.status(403).json({ error: 'Session revoked. Please login again.' });
+  try {
+    const user = jwt.verify(token, JWT_SECRET);
+    if (!user.uid) return res.status(403).json({ error: 'Invalid user session. Please login again.' });
+    const userDoc = await db.collection('users').doc(user.uid).get();
+    if (!userDoc.exists) { tokenBlacklist.add(token); return res.status(403).json({ error: 'User account no longer exists. Please login again.' }); }
+    const userData = userDoc.data() || {};
+    if (userData.status !== 'active') { tokenBlacklist.add(token); return res.status(403).json({ error: 'User account is blocked or inactive. Please login again.' }); }
+    if (Number(userData.sessionVersion || 0) !== Number(user.sessionVersion || 0)) { tokenBlacklist.add(token); return res.status(403).json({ error: 'Your session was revoked by the administrator. Please login again.' }); }
     req.user = user;
-    next();
-  });
+    return next();
+  } catch (error) {
+    if (error && ['JsonWebTokenError','TokenExpiredError','NotBeforeError'].includes(error.name)) return res.status(403).json({ error: 'Invalid or expired token. Please login again.' });
+    console.error('Authentication status check failed:', error);
+    return res.status(503).json({ error: 'Unable to verify account status. Please retry when online.' });
+  }
 };
 
 const authenticateAdmin = async (req, res, next) => {
@@ -204,12 +193,11 @@ app.post('/api/login', async (req, res) => {
     }
 
     const userDoc = await db.collection('users').doc(userRecord.uid).get();
-    if (userDoc.exists && userDoc.data().status === 'blocked') {
-      return res.status(403).json({ error: 'Your account has been suspended.' });
-    }
-
+    if (!userDoc.exists) return res.status(403).json({ error: 'This account is no longer available. Contact the administrator.' });
+    const loginUserData = userDoc.data() || {};
+    if (loginUserData.status !== 'active') return res.status(403).json({ error: 'Your account is blocked or inactive. Contact the administrator.' });
     const token = jwt.sign(
-      { uid: userRecord.uid, email: userRecord.email, verified: true, iat: Date.now() },
+      { uid: userRecord.uid, email: userRecord.email, verified: true, sessionVersion: Number(loginUserData.sessionVersion || 0) },
       JWT_SECRET,
       { expiresIn: '7d' }
     );
@@ -223,35 +211,7 @@ app.post('/api/login', async (req, res) => {
       } catch(e) {}
     }
 
-    let userData = {};
-    try {
-      const userDocData = await db.collection('users').doc(userRecord.uid).get();
-      if (userDocData.exists) {
-        userData = userDocData.data();
-      } else {
-        const defaultData = {
-          settings: {
-            refNo: '1/DO CCD',
-            centerDo: 'PAKPATTAN',
-            toDate: '01/01/2026',
-            dateAfterTrack: '01/09/2025',
-            fir: 'FIR-1112/24',
-            us: '395/412',
-            ps: 'Saddar Arifwala',
-            io: 'ASI Muhammad Naeem',
-            ioNo: '0300-9793362',
-            divisionRo: 'SAHIWAL',
-            divRef: '3097',
-            divDate: '30/11/2025'
-          },
-          status: 'active'
-        };
-        await db.collection('users').doc(userRecord.uid).set(defaultData);
-        userData = defaultData;
-      }
-    } catch (firestoreError) {
-      userData = { settings: {} };
-    }
+    const userData = loginUserData;
 
     res.json({
       token,
@@ -486,6 +446,7 @@ app.post('/api/admin/create-user', authenticateAdmin, async (req, res) => {
     // Create user settings
     await db.collection('users').doc(userRecord.uid).set({
       status: 'active',
+      sessionVersion: 0,
       settings: {
         refNo: '1/DO CCD',
         centerDo: 'PAKPATTAN',
@@ -522,32 +483,21 @@ app.post('/api/admin/create-user', authenticateAdmin, async (req, res) => {
 app.post('/api/admin/delete-user', authenticateAdmin, async (req, res) => {
   try {
     const { email, adminSecret } = req.body;
-    
-    if (adminSecret !== process.env.ADMIN_SECRET_KEY) {
-      return res.status(403).json({ error: 'Unauthorized: Invalid admin secret key' });
-    }
-
-    console.log('Deleting user:', email);
+    if (adminSecret !== process.env.ADMIN_SECRET_KEY) return res.status(403).json({ error: 'Unauthorized: Invalid admin secret key' });
+    if (!email) return res.status(400).json({ error: 'User email required' });
     const userRecord = await admin.auth().getUserByEmail(email);
-    
-    await db.collection('users').doc(userRecord.uid).delete();
-    await db.collection('stats').doc(userRecord.uid).delete();
-    
-    const historySnapshot = await db.collection('history')
-      .where('userId', '==', userRecord.uid)
-      .get();
-    
-    const batch = db.batch();
-    historySnapshot.docs.forEach(doc => batch.delete(doc.ref));
-    await batch.commit();
-
+    const userRef = db.collection('users').doc(userRecord.uid);
+    const existing = await userRef.get();
+    const nextVersion = Number((existing.exists && existing.data().sessionVersion) || 0) + 1;
+    await userRef.set({ status: 'deleted', sessionVersion: nextVersion, deletedAt: admin.firestore.FieldValue.serverTimestamp(), deletedBy: req.admin.email }, { merge: true });
+    try { await admin.auth().revokeRefreshTokens(userRecord.uid); } catch (e) { console.error('Refresh-token revoke during delete:', e); }
     await admin.auth().deleteUser(userRecord.uid);
-
-    res.json({ success: true, message: 'User deleted completely' });
-  } catch (error) {
-    console.error('Delete user error:', error);
-    res.status(500).json({ error: error.message });
-  }
+    await db.collection('stats').doc(userRecord.uid).delete();
+    const historySnapshot = await db.collection('history').where('userId', '==', userRecord.uid).get();
+    if (!historySnapshot.empty) { const batch = db.batch(); historySnapshot.docs.forEach(doc => batch.delete(doc.ref)); await batch.commit(); }
+    await userRef.delete();
+    res.json({ success: true, message: 'User deleted; all active sessions have been revoked.' });
+  } catch (error) { console.error('Delete user error:', error); res.status(500).json({ error: error.message }); }
 });
 
 // ==================== 11. ADMIN: VERIFY TOKEN ====================
@@ -625,25 +575,14 @@ app.post('/api/admin/block-user', authenticateAdmin, async (req, res) => {
   try {
     const { uid } = req.body;
     if (!uid) return res.status(400).json({ error: 'User ID required' });
-    
-    console.log(`🔨 Admin blocking user: ${uid}`);
-    
-    await db.collection('users').doc(uid).set({
-      status: 'blocked',
-      blockedAt: admin.firestore.FieldValue.serverTimestamp(),
-      blockedBy: req.admin.email
-    }, { merge: true });
-    
+    const userRef = db.collection('users').doc(uid);
+    const existingUser = await userRef.get();
+    const nextSessionVersion = Number((existingUser.exists && existingUser.data().sessionVersion) || 0) + 1;
+    await userRef.set({ status: 'blocked', sessionVersion: nextSessionVersion, blockedAt: admin.firestore.FieldValue.serverTimestamp(), blockedBy: req.admin.email }, { merge: true });
     await admin.auth().updateUser(uid, { disabled: true });
     await admin.auth().revokeRefreshTokens(uid);
-    
-    console.log(`✅ User ${uid} blocked successfully`);
-    
-    res.json({ success: true, message: 'User blocked successfully' });
-  } catch (error) {
-    console.error('Block user error:', error);
-    res.status(500).json({ error: error.message });
-  }
+    res.json({ success: true, message: 'User blocked; all active sessions revoked.' });
+  } catch (error) { console.error('Block user error:', error); res.status(500).json({ error: error.message }); }
 });
 
 // ==================== 15. ADMIN: UNBLOCK USER ====================
@@ -651,17 +590,13 @@ app.post('/api/admin/unblock-user', authenticateAdmin, async (req, res) => {
   try {
     const { uid } = req.body;
     if (!uid) return res.status(400).json({ error: 'User ID required' });
-    
-    console.log(`🔓 Admin unblocking user: ${uid}`);
-    
-    await db.collection('users').doc(uid).set({ status: 'active' }, { merge: true });
+    const userRef = db.collection('users').doc(uid);
+    const existingUser = await userRef.get();
+    if (!existingUser.exists) return res.status(404).json({ error: 'User account not found.' });
+    await userRef.set({ status: 'active' }, { merge: true });
     await admin.auth().updateUser(uid, { disabled: false });
-    
-    res.json({ success: true, message: 'User unblocked successfully' });
-  } catch (error) {
-    console.error('Unblock user error:', error);
-    res.status(500).json({ error: error.message });
-  }
+    res.json({ success: true, message: 'User unblocked. Please log in again.' });
+  } catch (error) { console.error('Unblock user error:', error); res.status(500).json({ error: error.message }); }
 });
 
 // ==================== 16. ADMIN: FORCE LOGOUT USER ====================
@@ -669,15 +604,14 @@ app.post('/api/admin/logout-user', authenticateAdmin, async (req, res) => {
   try {
     const { uid } = req.body;
     if (!uid) return res.status(400).json({ error: 'User ID required' });
-    
-    console.log(`🚪 Admin force logging out user: ${uid}`);
+    const userRef = db.collection('users').doc(uid);
+    const userDoc = await userRef.get();
+    if (!userDoc.exists) return res.status(404).json({ error: 'User account not found.' });
+    const nextSessionVersion = Number(userDoc.data().sessionVersion || 0) + 1;
+    await userRef.set({ sessionVersion: nextSessionVersion }, { merge: true });
     await admin.auth().revokeRefreshTokens(uid);
-    
-    res.json({ success: true, message: 'User logged out successfully' });
-  } catch (error) {
-    console.error('Force logout error:', error);
-    res.status(500).json({ error: error.message });
-  }
+    res.json({ success: true, message: 'User logged out and active app sessions revoked.' });
+  } catch (error) { console.error('Force logout error:', error); res.status(500).json({ error: error.message }); }
 });
 
 
