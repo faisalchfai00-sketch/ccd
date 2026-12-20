@@ -46,7 +46,7 @@ try {
 
 // ==================== EXPRESS SETUP ====================
 const app = express();
-const APP_VERSION = '1.0.1';
+const APP_VERSION = '1.0.2';
 const JWT_SECRET = process.env.JWT_SECRET || 'fallback_secret_change_me';
 
 // Middleware
@@ -699,7 +699,7 @@ const excelTemplateConfig = {
     dateColumns: true
   },
   'ownership-location': {
-    downloadName: 'Ownership + Location.xlsx',
+    downloadName: 'location.xlsx',
     headers: ['mobile_number', 'request_type'],
     dateColumns: false
   }
@@ -738,6 +738,7 @@ app.post('/api/download-excel', authenticateToken, async (req, res) => {
       return res.status(400).json({ error: 'Invalid Excel export type' });
     }
 
+    let downloadName = config.downloadName;
     const suppliedNumbers = req.body && req.body.numbers;
     if (!Array.isArray(suppliedNumbers)) {
       return res.status(400).json({ error: 'Numbers must be provided as a list' });
@@ -771,6 +772,7 @@ app.post('/api/download-excel', authenticateToken, async (req, res) => {
       if (!['location', 'ownership'].includes(requestType)) {
         return res.status(400).json({ error: 'Request type must be location or ownership' });
       }
+      downloadName = requestType === 'location' ? 'location.xlsx' : 'ownership.xlsx';
     }
 
     // Build the workbook in memory. This deliberately avoids reading template files
@@ -819,7 +821,7 @@ app.post('/api/download-excel', authenticateToken, async (req, res) => {
           // Keep mobile numbers, IMEIs and CNICs as text to preserve all digits.
           cell.numFmt = '@';
         } else if (config.dateColumns) {
-          cell.numFmt = 'dd/mm/yyyy';
+          cell.numFmt = (type === 'cdr' || type === 'imei') ? 'mm/dd/yyyy' : 'dd/mm/yyyy';
         }
       });
     });
@@ -827,7 +829,7 @@ app.post('/api/download-excel', authenticateToken, async (req, res) => {
     worksheet.views = [{ state: 'frozen', ySplit: 1 }];
     const outputBuffer = await workbook.xlsx.writeBuffer();
     res.setHeader('Content-Type', 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
-    res.setHeader('Content-Disposition', `attachment; filename="${config.downloadName}"`);
+    res.setHeader('Content-Disposition', `attachment; filename="${downloadName}"`);
     res.setHeader('Cache-Control', 'no-store');
     return res.status(200).send(Buffer.from(outputBuffer));
   } catch (error) {
