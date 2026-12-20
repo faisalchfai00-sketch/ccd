@@ -46,7 +46,7 @@ try {
 
 // ==================== EXPRESS SETUP ====================
 const app = express();
-const APP_VERSION = '1.0.3';
+const APP_VERSION = '1.0.4';
 const JWT_SECRET = process.env.JWT_SECRET || 'fallback_secret_change_me';
 
 // Middleware
