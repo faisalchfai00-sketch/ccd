@@ -46,7 +46,7 @@ try {
 
 // ==================== EXPRESS SETUP ====================
 const app = express();
-const APP_VERSION = '1.0.4';
+const APP_VERSION = '1.0.5';
 const JWT_SECRET = process.env.JWT_SECRET || 'fallback_secret_change_me';
 
 // Middleware
@@ -733,7 +733,30 @@ function parseExportDate(value, fieldName) {
 app.post('/api/download-excel', authenticateToken, async (req, res) => {
   try {
     const type = String((req.body && req.body.type) || '').trim().toLowerCase();
-    const config = excelTemplateConfig[type];
+    let config = excelTemplateConfig[type];
+    let larcRequestTypes = [];
+    let larcColumnHeader = '';
+
+    if (type === 'larc') {
+      const allowedRequestTypes = ['CDR', 'IMEI', 'Location', 'Sub Info', 'Get CNIC'];
+      const suppliedTypes = req.body && req.body.requestTypes;
+      if (!Array.isArray(suppliedTypes) || !suppliedTypes.length || suppliedTypes.some(value => !allowedRequestTypes.includes(String(value)))) {
+        return res.status(400).json({ error: 'Select one or more valid LARC request types' });
+      }
+      larcRequestTypes = [...new Set(suppliedTypes.map(value => String(value)))];
+      const columnParts = [];
+      if (larcRequestTypes.includes('IMEI')) columnParts.push('imei');
+      if (larcRequestTypes.includes('Get CNIC')) columnParts.push('cnic');
+      if (larcRequestTypes.some(value => ['CDR', 'Location', 'Sub Info'].includes(value))) columnParts.push('mobile_number');
+      larcColumnHeader = columnParts.join('/');
+      const hasDateColumns = larcRequestTypes.some(value => value === 'CDR' || value === 'IMEI');
+      config = {
+        downloadName: `${larcRequestTypes.join(' + ')}.xlsx`,
+        headers: hasDateColumns ? [larcColumnHeader, 'from_date', 'to_date'] : [larcColumnHeader],
+        dateColumns: hasDateColumns
+      };
+    }
+
     if (!config) {
       return res.status(400).json({ error: 'Invalid Excel export type' });
     }
@@ -759,8 +782,15 @@ app.post('/api/download-excel', authenticateToken, async (req, res) => {
     let toDate = null;
     if (config.dateColumns) {
       try {
-        fromDate = parseExportDate(req.body.fromDate, 'Date After Track');
-        toDate = parseExportDate(req.body.toDate, 'TO Date');
+        if (type === 'larc') {
+          const rawFromDate = String((req.body && req.body.fromDate) || '').trim();
+          const rawToDate = String((req.body && req.body.toDate) || '').trim();
+          fromDate = rawFromDate ? parseExportDate(rawFromDate, 'Date After Track') : null;
+          toDate = rawToDate ? parseExportDate(rawToDate, 'TO Date') : null;
+        } else {
+          fromDate = parseExportDate(req.body.fromDate, 'Date After Track');
+          toDate = parseExportDate(req.body.toDate, 'TO Date');
+        }
       } catch (dateError) {
         return res.status(400).json({ error: dateError.message });
       }
@@ -797,7 +827,7 @@ app.post('/api/download-excel', authenticateToken, async (req, res) => {
     headerRow.alignment = { horizontal: 'center', vertical: 'middle' };
     headerRow.eachCell((cell) => { cell.border = thinBorder; });
 
-    const widths = {
+    const widths = type === 'larc' ? (config.dateColumns ? [26, 15, 15] : [26]) : {
       cdr: [18, 15, 15],
       cnic: [18],
       imei: [18, 15, 15],
@@ -808,7 +838,7 @@ app.post('/api/download-excel', authenticateToken, async (req, res) => {
     numbers.forEach((number) => {
       const values = [String(number)];
       if (config.dateColumns) {
-        values.push(fromDate, toDate);
+        values.push(fromDate || '', toDate || '');
       } else if (type === 'ownership-location') {
         values.push(requestType);
       }
@@ -821,7 +851,7 @@ app.post('/api/download-excel', authenticateToken, async (req, res) => {
           // Keep mobile numbers, IMEIs and CNICs as text to preserve all digits.
           cell.numFmt = '@';
         } else if (config.dateColumns) {
-          cell.numFmt = (type === 'cdr' || type === 'imei') ? 'mm/dd/yyyy' : 'dd/mm/yyyy';
+          cell.numFmt = (type === 'cdr' || type === 'imei' || type === 'larc') ? 'mm/dd/yyyy' : 'dd/mm/yyyy';
         }
       });
     });
